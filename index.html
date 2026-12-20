@@ -96,7 +96,7 @@ const mLabel=m=>MN[+m.slice(5)-1]+' '+m.slice(0,4);
 const COL=['#6366f1','#22c55e','#f59e0b','#ef4444','#06b6d4','#a855f7','#ec4899','#84cc16','#f97316','#14b8a6'];
 
 /* ---------- state ---------- */
-function blank(){return{v:1,baseYear:2026,dark:false,lastBackup:null,salaries:[],funds:[],loans:[],expenses:[],allocs:[],deductions:[],years:[2027]}}
+function blank(){return{v:1,baseYear:2026,dark:false,lastBackup:null,snapshots:{},salaries:[],funds:[],loans:[],expenses:[],allocs:[],deductions:[],years:[2027]}}
 /* Older saves counted loan payments in order from the first month. Convert them to explicit months. */
 function migrate(st){(st.loans||[]).forEach(l=>{let idx=0;(l.payments||[]).forEach(p=>{
   if(Array.isArray(p.months)){idx+=p.months.length;return}
@@ -110,9 +110,20 @@ function save(){try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){alert('
 
 /* ---------- calculations ---------- */
 const sum=(a,f)=>a.reduce((t,x)=>t+num(f(x)),0);
-const fundPut=f=>sum(S.allocs.filter(a=>a.fundId===f.id),a=>sum(Object.values(a.puts||{}),x=>x));
-const fundDed=f=>sum(S.deductions.filter(d=>d.fundId===f.id&&!d.returned),d=>d.amount);
-const fundTotal=f=>num(f.base)+fundPut(f)-fundDed(f);
+/* Funds are tracked year by year: a year opens with the previous year's closing amount.
+   "Saving" a year freezes its closing amounts (S.snapshots) so the next year starts from them. */
+const curYr=NOW.getFullYear();
+const inYear=(y,Y)=>y===Y||(Y===S.baseYear&&y<Y);
+const yearPut=(f,Y)=>sum(S.allocs.filter(a=>a.fundId===f.id),a=>sum(Object.entries(a.puts||{}).filter(([m])=>inYear(+m.slice(0,4),Y)),e=>e[1]));
+const yearDed=(f,Y)=>sum(S.deductions.filter(d=>d.fundId===f.id&&!d.returned&&inYear(+d.date.slice(0,4),Y)),d=>d.amount);
+const snapOf=(f,Y)=>{const s=(S.snapshots||{})[Y];return s&&s[f.id]!=null?num(s[f.id]):null};
+const startYr=f=>Math.max(S.baseYear,f.startYear||S.baseYear);
+const yearOpen=(f,Y)=>Y<startYr(f)?0:(Y===startYr(f)?num(f.base):yearClose(f,Y-1));
+const yearCalc=(f,Y)=>yearOpen(f,Y)+yearPut(f,Y)-yearDed(f,Y);
+const yearClose=(f,Y)=>{const s=snapOf(f,Y);return s!=null?s:yearCalc(f,Y)};
+const ys0=()=>[S.baseYear,endYear(),...(S.years||[])];
+const endYear=()=>{const ys=[S.baseYear,curYr,...(S.years||[]).filter(y=>y<=curYr+1)];S.allocs.forEach(a=>Object.keys(a.puts||{}).forEach(m=>ys.push(+m.slice(0,4))));S.deductions.forEach(d=>ys.push(+d.date.slice(0,4)));return Math.max(...ys.filter(y=>y>=S.baseYear))};
+const fundTotal=f=>yearClose(f,endYear());
 const paidAmt=l=>sum(l.payments,p=>p.amount);
 const covered=l=>{const s=new Set();l.payments.forEach(p=>(p.months||[]).forEach(m=>s.add(m)));return s};
 const paidMonths=l=>covered(l).size;
@@ -271,14 +282,30 @@ function vSal(){
 const dedIn=m=>sum(S.deductions.filter(d=>d.date.startsWith(m)&&!d.returned),d=>d.amount);
 
 function vFunds(){
-  const rows=S.funds.map(f=>`<tr><td><b>${esc(f.name)}</b></td><td>${esc(f.type)}</td><td>${esc(f.purpose)}</td>
-   <td><input type="number" step="any" value="${num(f.base)}" onchange="A.fundBase('${f.id}',this.value)"></td>
-   <td class="pos">+ ${peso(fundPut(f))}</td><td class="neg">− ${peso(fundDed(f))}</td><td><b>${peso(fundTotal(f))}</b></td>
-   <td><button class="btn sm" onclick="A.fundHist('${f.id}')">📜</button> <button class="btn sm" onclick="A.fundEdit('${f.id}')">✏️</button> <button class="btn sm" onclick="A.fundDel('${f.id}')">🗑️</button></td></tr>`).join('');
-  return `<div class="card"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b>💰 Savings & funds</b><span class="mu">Saved as of year</span><input style="width:90px" type="number" value="${S.baseYear}" onchange="A.baseYear(this.value)"></div>
-  <div class="wrap"><table><tr><th>Name</th><th>Type</th><th>Purpose</th><th>Saved as of ${S.baseYear}</th><th>+ Allocated</th><th>− Deducted</th><th>Current total</th><th></th></tr>${rows||'<tr><td colspan="8" class="empty">No funds yet. Add one, or load your starter list.</td></tr>'}</table></div>
+  const ys=[];for(let y=S.baseYear;y<=Math.max(endYear(),...(S.years||[]));y++)ys.push(y);
+  const Y=ys.includes(UI.fundYear)?UI.fundYear:(ys.includes(curYr)?curYr:S.baseYear);
+  const locked=!!(S.snapshots&&S.snapshots[Y]);
+  let drift=0;
+  const rows=S.funds.map(f=>{
+    const o=yearOpen(f,Y),p=yearPut(f,Y),d=yearDed(f,Y),c=yearClose(f,Y);
+    if(locked&&snapOf(f,Y)!=null)drift+=yearCalc(f,Y)-snapOf(f,Y);
+    return `<tr><td><b>${esc(f.name)}</b></td><td>${esc(f.type)}</td><td>${esc(f.purpose)}</td>
+   <td>${(Y===startYr(f)&&!locked)?`<input type="number" step="any" value="${num(f.base)}" onchange="A.fundBase('${f.id}',this.value)">`:peso(o)}</td>
+   <td class="pos">+ ${peso(p)}</td><td class="neg">− ${peso(d)}</td><td><b>${peso(c)}</b></td>
+   <td><button class="btn sm" onclick="A.fundHist('${f.id}')">📜</button> <button class="btn sm" onclick="A.fundEdit('${f.id}')">✏️</button> <button class="btn sm" onclick="A.fundDel('${f.id}')">🗑️</button></td></tr>`}).join('');
+  const T=fn=>sum(S.funds,fn);
+  const totalRow=S.funds.length?`<tr><td colspan="3"><b>Total ${Y}</b></td><td><b>${peso(T(f=>yearOpen(f,Y)))}</b></td><td class="pos"><b>+ ${peso(T(f=>yearPut(f,Y)))}</b></td><td class="neg"><b>− ${peso(T(f=>yearDed(f,Y)))}</b></td><td><b>${peso(T(f=>yearClose(f,Y)))}</b></td><td></td></tr>`:'';
+  const lockBtn=locked?`<button class="btn" onclick="A.unlockYear(${Y})">🔓 Unlock ${Y}</button>`:`<button class="btn pri" onclick="A.lockYear(${Y})">🔒 Save ${Y}</button>`;
+  return `<div class="card"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><b>💰 Savings & funds</b>
+   <span class="mu">Year</span><select style="width:100px" onchange="UI.fundYear=+this.value;render()">${ys.map(y=>`<option ${y===Y?'selected':''}>${y}</option>`).join('')}</select>
+   ${(S.snapshots&&S.snapshots[Y])?'<span class="pos">🔒 Saved</span>':''}
+   ${lockBtn}<button class="btn" onclick="A.addFundYear()">+ Next year</button></div>
+  ${locked?`<p class="mu">${Y} is saved. ${Y+1} starts from these closing amounts.</p>`:''}
+  ${locked&&Math.abs(drift)>0.005?`<p class="neg">⚠ Entries in ${Y} changed after you saved it (difference ${peso(drift)}). Unlock and save again to update ${Y+1}.</p>`:''}
+  <div class="wrap"><table><tr><th>Name</th><th>Type</th><th>Purpose</th><th>${Y===S.baseYear?'Saved as of '+Y:'Opening '+Y+' (from '+(Y-1)+')'}</th><th>+ Added ${Y}</th><th>− Deducted ${Y}</th><th>${Y} total</th><th></th></tr>${rows||'<tr><td colspan="8" class="empty">No funds yet. Add one, or load your starter list.</td></tr>'}${totalRow}</table></div>
   <div class="row" style="justify-content:flex-start"><button class="btn pri" onclick="A.fundAdd()">+ Add Fund</button>${S.funds.length?'':'<button class="btn" onclick="A.starter()">Load my starter list (names only)</button>'}</div>
-  <p class="mu">Current total = Saved + Allocations − Deductions. Type the starting amount right in the table.</p></div>`;
+  <p class="mu">${Y} total = ${Y===S.baseYear?'Saved amount':'Opening (last year\'s total)'} + Allocations added in ${Y} − Deductions in ${Y}. Click 🔒 Save ${Y} when the year is final; then switch to ${Y+1} and just add the new money. Type a fund's starting amount in the table in the year it starts.</p>
+  ${Y===S.baseYear?`<p class="mu">First year tracked: <input style="width:90px;display:inline" type="number" value="${S.baseYear}" onchange="A.baseYear(this.value)"></p>`:''}</div>`;
 }
 
 function vLoans(){
@@ -369,9 +396,13 @@ function render(){
 const A={
   mv(n){UI.month=n===0?curM:mAdd(UI.month,n);render()},
   baseYear(v){S.baseYear=Math.round(num(v))||2026;save()},
+  lockYear(Y){if(!confirm('Save '+Y+'? The closing amount of every fund is frozen, and '+(Y+1)+' will start from these amounts.\n(You can unlock it later.)'))return;
+    S.snapshots=S.snapshots||{};S.snapshots[Y]={};S.funds.forEach(f=>{S.snapshots[Y][f.id]=yearCalc(f,Y)});UI.fundYear=Y;save()},
+  unlockYear(Y){if(!confirm('Unlock '+Y+'? Its amounts will follow your entries again, and '+(Y+1)+' will update with them.'))return;delete S.snapshots[Y];save()},
+  addFundYear(){const n=Math.max(...ys0())+1;if(n>curYr+1&&!confirm('Add '+n+'? That is more than a year ahead.'))return;S.years=S.years||[];if(!S.years.includes(n))S.years.push(n);UI.fundYear=n;save()},
   fundBase(id,v){S.funds.find(f=>f.id===id).base=num(v);save()},
-  fundAdd(){form('Add fund',[{k:'name',label:'Name'},{k:'type',label:'Type (Bank, E-wallet, Cash...)',value:'Bank'},{k:'purpose',label:'Purpose'},{k:'base',label:'Saved as of '+S.baseYear,type:'number',value:0}],o=>{if(!o.name.trim())return;S.funds.push({id:uid(),name:o.name.trim(),type:o.type,purpose:o.purpose,base:o.base});save()})},
-  fundEdit(id){const f=S.funds.find(x=>x.id===id);form('Edit fund',[{k:'name',label:'Name',value:f.name},{k:'type',label:'Type',value:f.type},{k:'purpose',label:'Purpose',value:f.purpose},{k:'base',label:'Saved as of '+S.baseYear,type:'number',value:f.base}],o=>{Object.assign(f,{name:o.name,type:o.type,purpose:o.purpose,base:o.base});save()})},
+  fundAdd(){const sy=Math.max(S.baseYear,(UI.tab==='funds'&&UI.fundYear)||S.baseYear);form('Add fund',[{k:'name',label:'Name'},{k:'type',label:'Type (Bank, E-wallet, Cash...)',value:'Bank'},{k:'purpose',label:'Purpose'},{k:'base',label:'Amount already saved in '+sy,type:'number',value:0}],o=>{if(!o.name.trim())return;S.funds.push({id:uid(),name:o.name.trim(),type:o.type,purpose:o.purpose,base:o.base,startYear:sy});save()})},
+  fundEdit(id){const f=S.funds.find(x=>x.id===id);form('Edit fund',[{k:'name',label:'Name',value:f.name},{k:'type',label:'Type',value:f.type},{k:'purpose',label:'Purpose',value:f.purpose},{k:'base',label:'Starting amount ('+startYr(f)+')',type:'number',value:f.base}],o=>{Object.assign(f,{name:o.name,type:o.type,purpose:o.purpose,base:o.base});save()})},
   fundDel(id){const f=S.funds.find(x=>x.id===id);if(!confirm('Delete "'+f.name+'"? Its allocations and deductions will also be removed.'))return;S.funds=S.funds.filter(x=>x.id!==id);S.allocs=S.allocs.filter(a=>a.fundId!==id);S.deductions=S.deductions.filter(d=>d.fundId!==id);S.loans.forEach(l=>{if(l.fundId===id)l.fundId=''});save()},
   fundHist(id){const f=S.funds.find(x=>x.id===id);const ev=[];
     S.allocs.filter(a=>a.fundId===id).forEach(a=>Object.entries(a.puts||{}).forEach(([m,v])=>{if(num(v))ev.push([m+'-01','Allocation: '+a.name,num(v)])}));
