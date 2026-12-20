@@ -70,6 +70,9 @@ td input{width:110px}
 .kv div b{display:block;font-size:16px}
 .empty{color:var(--mu);padding:14px;text-align:center}
 .wrap{overflow-x:auto}
+.seg{display:flex;gap:6px;margin-top:4px}
+.seg button{flex:1;padding:9px;border-radius:10px;border:1px solid var(--bd);background:var(--card);color:var(--tx);cursor:pointer;font:inherit}
+.seg button.on{background:var(--pri);color:#fff;border-color:var(--pri)}
 </style>
 </head>
 <body>
@@ -195,15 +198,20 @@ function closeM(){$('#modal').classList.remove('on');$('#modal').innerHTML=''}
 function form(title,fields,onSave,note){
   const h=fields.map(f=>{
     const v=f.value==null?'':f.value;
-    if(f.type==='checkbox')return `<label class="ck"><input type="checkbox" name="${f.k}" ${v?'checked':''}> ${esc(f.label)}</label>`;
+    const sh=f.showIf?` data-showif="${f.showIf.k}=${f.showIf.v}"`:'';
+    if(f.type==='seg')return `<div${sh} style="margin-top:10px"><div class="mu" style="font-size:13px">${esc(f.label)}</div><div class="seg">${(f.options||[]).map(o=>`<button type="button" class="${o.v===v?'on':''}" data-k="${f.k}" data-v="${esc(o.v)}">${esc(o.t)}</button>`).join('')}</div><input type="hidden" name="${f.k}" value="${esc(v)}"></div>`;
+    if(f.type==='checkbox')return `<label class="ck"${sh}><input type="checkbox" name="${f.k}" ${v?'checked':''}> ${esc(f.label)}</label>`;
     let inp;
     if(f.type==='select')inp=`<select name="${f.k}">${(f.options||[]).map(o=>`<option value="${esc(o.v)}" ${o.v===v?'selected':''}>${esc(o.t)}</option>`).join('')}</select>`;
     else if(f.type==='textarea')inp=`<textarea name="${f.k}" rows="2">${esc(v)}</textarea>`;
     else inp=`<input name="${f.k}" type="${f.type||'text'}" ${f.type==='number'?'step="any"':''} ${f.list?'list="dl_'+f.k+'" autocomplete="off"':''} value="${esc(v)}">`+(f.list?`<datalist id="dl_${f.k}">${f.list.map(x=>`<option value="${esc(x)}">`).join('')}</datalist>`:'');
-    return `<label>${esc(f.label)}${inp}</label>`;
+    return `<label${sh}>${esc(f.label)}${inp}</label>`;
   }).join('');
   $('#modal').innerHTML=`<div class="box"><h3 style="margin:0">${title}</h3>${note?`<p class="mu">${note}</p>`:''}<form id="f">${h}<div class="row"><button type="button" class="btn" onclick="closeM()">Cancel</button><button class="btn pri">Save</button></div></form></div>`;
   $('#modal').classList.add('on');
+  const upd=()=>document.querySelectorAll('#f [data-showif]').forEach(el=>{const [k,val]=el.dataset.showif.split('=');el.style.display=$('#f [name="'+k+'"]').value===val?'':'none'});
+  document.querySelectorAll('#f .seg button').forEach(b=>b.onclick=()=>{$('#f [name="'+b.dataset.k+'"]').value=b.dataset.v;b.parentNode.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));upd()});
+  upd();
   $('#f').onsubmit=e=>{
     e.preventDefault();const o={};
     fields.forEach(f=>{const el=$('#f [name="'+f.k+'"]');o[f.k]=f.type==='checkbox'?el.checked:(f.type==='number'?num(el.value):el.value)});
@@ -585,9 +593,17 @@ const A={
     UI.month=n+'-01';save()},
 
   /* deductions */
-  dedFields(d){d=d||{date:UI.month===curM?todayStr:UI.month+'-01',fundId:(S.funds[0]||{id:'salary'}).id,amount:0,reason:'',notes:'',toReturn:false};return [{k:'date',label:'Date',type:'date',value:d.date},{k:'fundId',label:'Take from',type:'select',options:srcOpts(),value:d.fundId},{k:'amount',label:'Amount',type:'number',value:d.amount},{k:'reason',label:'Reason',value:d.reason},{k:'notes',label:'Notes',type:'textarea',value:d.notes},{k:'toReturn',label:'I need to return this money later',type:'checkbox',value:d.toReturn}]},
-  dedAdd(){form('Add deduction',A.dedFields(),o=>{if(o.amount<=0)return;S.deductions.push(Object.assign(o,{id:uid(),returned:false}));save()})},
-  dedEdit(id){const d=S.deductions.find(x=>x.id===id);form('Edit deduction',A.dedFields(d),o=>{Object.assign(d,o);save()})},
+  dedFields(d){d=d||{date:UI.month===curM?todayStr:UI.month+'-01',fundId:'salary',amount:0,reason:'',notes:'',toReturn:false};
+    const sal=d.fundId==='salary'||!S.funds.some(f=>f.id===d.fundId);
+    return [{k:'date',label:'Date',type:'date',value:d.date},
+      {k:'srcType',label:'Deduct from',type:'seg',options:[{v:'salary',t:'💵 Salary'},{v:'fund',t:'🏦 Funds'}],value:sal?'salary':'fund'},
+      {k:'fundId',label:'Which fund?',type:'select',options:fundOpts(),value:sal?(S.funds[0]||{}).id:d.fundId,showIf:{k:'srcType',v:'fund'}},{k:'amount',label:'Amount',type:'number',value:d.amount},{k:'reason',label:'Reason',value:d.reason},{k:'notes',label:'Notes',type:'textarea',value:d.notes},{k:'toReturn',label:'I need to return this money later',type:'checkbox',value:d.toReturn,showIf:{k:'srcType',v:'fund'}}]},
+  dedClean(o){
+    const fundId=o.srcType==='salary'?'salary':o.fundId;
+    if(o.srcType==='fund'&&!fundId){alert('Add a fund first (My Funds tab), or choose Salary.');return null}
+    return {date:o.date,fundId,amount:o.amount,reason:o.reason,notes:o.notes,toReturn:o.srcType==='fund'?o.toReturn:false}},
+  dedAdd(){form('Add deduction',A.dedFields(),o=>{if(o.amount<=0)return;const c=A.dedClean(o);if(!c)return;S.deductions.push(Object.assign(c,{id:uid(),returned:false}));save()},'For money spent outside your expenses and allocations. Choose where it comes out of: your salary, or one of your funds.')},
+  dedEdit(id){const d=S.deductions.find(x=>x.id===id);form('Edit deduction',A.dedFields(d),o=>{const c=A.dedClean(o);if(!c)return;Object.assign(d,c);save()})},
   dedDel(id){if(!confirm('Delete this deduction? The amount goes back into the fund.'))return;S.deductions=S.deductions.filter(x=>x.id!==id);save()},
   ret(id){const d=S.deductions.find(x=>x.id===id);if(!confirm('Mark '+peso(d.amount)+' as returned to '+fundName(d.fundId)+'? The fund total goes back up.'))return;d.returned=true;save()},
 
