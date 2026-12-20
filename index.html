@@ -96,13 +96,33 @@ const mLabel=m=>MN[+m.slice(5)-1]+' '+m.slice(0,4);
 const COL=['#6366f1','#22c55e','#f59e0b','#ef4444','#06b6d4','#a855f7','#ec4899','#84cc16','#f97316','#14b8a6'];
 
 /* ---------- state ---------- */
-function blank(){return{v:1,baseYear:2026,dark:false,lastBackup:null,snapshots:{},salaries:[],funds:[],loans:[],expenses:[],allocs:[],deductions:[],years:[2027]}}
+function blank(){return{v:1,baseYear:2026,dark:false,lastBackup:null,srcMig:true,allocMig:true,snapshots:{},salaries:[],funds:[],loans:[],expenses:[],allocs:[],deductions:[],years:[2027]}}
 /* Older saves counted loan payments in order from the first month. Convert them to explicit months. */
 function migrate(st){(st.loans||[]).forEach(l=>{let idx=0;(l.payments||[]).forEach(p=>{
   if(Array.isArray(p.months)){idx+=p.months.length;return}
   if(l.type==='loan'&&p.covers>0){p.months=[];for(let k=0;k<p.covers;k++)p.months.push(mAdd(l.startMonth,idx+k));idx+=p.covers}
   else p.months=[String(p.date).slice(0,7)];
-  delete p.covers})});return st}
+  delete p.covers})});
+  /* Newer saves record where each paid expense / loan payment came from (Salary or a fund) as a deduction. */
+  if(!st.srcMig){st.deductions=st.deductions||[];
+    (st.expenses||[]).forEach(e=>Object.entries(e.status||{}).forEach(([m,s])=>{if(s!=='paid')return;const key=e.id+'|'+m;
+      e.paidFrom=e.paidFrom||{};if(!e.paidFrom[m])e.paidFrom[m]='salary';
+      if(st.deductions.some(d=>d.expKey===key))return;
+      st.deductions.push({id:uid(),date:m+'-'+pad(Math.min(28,e.day||1)),fundId:'salary',amount:(e.over&&e.over[m]!=null)?e.over[m]:e.amount,reason:'Expense: '+e.name,notes:'',toReturn:false,returned:false,expKey:key})}));
+    (st.loans||[]).forEach(l=>(l.payments||[]).forEach(p=>{if(st.deductions.some(d=>d.paymentId===p.id))return;
+      st.deductions.push({id:uid(),date:p.date,fundId:'salary',amount:p.amount,reason:'Payment: '+l.name,notes:p.note||'',toReturn:false,returned:false,paymentId:p.id})}));
+    st.srcMig=true}
+  /* Allocations used to be "from a start month, every month" with typed-in amounts. Now: per year, Paid/Pass + deduct-from per month. */
+  if(!st.allocMig){st.deductions=st.deductions||[];
+    (st.allocs||[]).forEach(a=>{
+      if(a.year==null)a.year=+String(a.startMonth||curM).slice(0,4);
+      a.day=a.day||1;a.source=a.source||'salary';a.status=a.status||{};a.src=a.src||{};a.over=a.over||{};
+      Object.entries(a.puts||{}).forEach(([m,v])=>{if(num(v)<=0)return;
+        a.status[m]='paid';a.src[m]='salary';if(num(v)!==num(a.fixed))a.over[m]=num(v);
+        const key=a.id+'|'+m;
+        if(!st.deductions.some(d=>d.allocKey===key))st.deductions.push({id:uid(),date:m+'-01',fundId:'salary',amount:num(v),reason:'Allocation: '+a.name,notes:'',toReturn:false,returned:false,allocKey:key})})});
+    st.allocMig=true}
+  return st}
 function load(){try{const s=JSON.parse(localStorage.getItem(KEY));if(s&&s.v)return migrate(Object.assign(blank(),s))}catch(e){}return blank()}
 let S=load();
 let UI={tab:'dash',month:curM,year:2027};
@@ -129,8 +149,18 @@ const covered=l=>{const s=new Set();l.payments.forEach(p=>(p.months||[]).forEach
 const paidMonths=l=>covered(l).size;
 const nextUnpaid=l=>{const cv=covered(l);for(let i=0;i<(l.months||0);i++){const mm=mAdd(l.startMonth,i);if(!cv.has(mm))return mm}return null};
 const remaining=l=>Math.max(0,num(l.total)-paidAmt(l));
-const fundName=id=>(S.funds.find(f=>f.id===id)||{}).name||'—';
+const fundName=id=>id==='salary'?'💵 Salary':id==='hold'?'⏸ Hold':((S.funds.find(f=>f.id===id)||{}).name||'—');
 const fundOpts=()=>S.funds.map(f=>({v:f.id,t:f.name}));
+const srcOpts=()=>[{v:'salary',t:'💵 Salary'}].concat(fundOpts());
+/* where an expense is paid from in month m: 'salary' or a fund id */
+const holdOpts=()=>[{v:'hold',t:'⏸ Hold (no deduction yet)'}].concat(srcOpts());
+const okSrc=s=>s==='salary'||s==='hold'||S.funds.some(f=>f.id===s);
+const effSrc=(e,m)=>{const s=(e.paidFrom&&e.paidFrom[m])||e.source||'salary';return okSrc(s)?s:'salary'};
+/* allocations: set once per YEAR (amount every month), then each month is Paid / Pass and paid from Salary / a fund / Hold */
+const allocActive=(a,m)=>!a.done&&a.year===+m.slice(0,4);
+const allocAmt=(a,m)=>(a.over&&a.over[m]!=null)?num(a.over[m]):num(a.fixed);
+const allocSrc=(a,m)=>{const s=(a.src&&a.src[m])||a.source||'salary';return okSrc(s)?s:'salary'};
+const loanSrc=l=>l.fundId&&S.funds.some(f=>f.id===l.fundId)?l.fundId:'salary';
 
 function rowsFor(m){
   const r=[];
@@ -138,7 +168,7 @@ function rowsFor(m){
     if(e.doneFrom&&m>=e.doneFrom)return;
     if(m<e.startMonth)return;
     if(!e.repeat&&m!==e.startMonth)return;
-    r.push({kind:'e',id:e.id,name:e.name,day:e.day,amount:(e.over&&e.over[m]!=null)?e.over[m]:e.amount,status:(e.status&&e.status[m])||'pending',prepaid:!!(e.prepaid&&e.prepaid[m]),notes:e.notes});
+    r.push({kind:'e',id:e.id,name:e.name,day:e.day,amount:(e.over&&e.over[m]!=null)?e.over[m]:e.amount,status:(e.status&&e.status[m])||'pending',prepaid:!!(e.prepaid&&e.prepaid[m]),notes:e.notes,src:effSrc(e,m)});
   });
   S.loans.forEach(l=>{
     if(l.done)return;
@@ -146,12 +176,16 @@ function rowsFor(m){
     if(l.type==='loan'){
       if(i>=l.months)return;
       const paid=covered(l).has(m);
-      r.push({kind:'l',id:l.id,name:'💳 '+l.name,day:l.dueDay,amount:l.perMonth,status:paid?'paid':(l.pass&&l.pass[m]?'pass':'pending'),prepaid:paid&&m>curM,notes:'Payment '+(i+1)+' of '+l.months+' (auto from Loans & Credits)'});
+      r.push({kind:'l',id:l.id,name:'💳 '+l.name,day:l.dueDay,amount:l.perMonth,status:paid?'paid':(l.pass&&l.pass[m]?'pass':'pending'),prepaid:paid&&m>curM,notes:'Payment '+(i+1)+' of '+l.months+' (auto from Loans & Credits)',src:loanSrc(l)});
     }else{
       const pd=covered(l).has(m);
       if(remaining(l)<=0&&!pd)return;
-      r.push({kind:'l',id:l.id,name:'💳 '+l.name,day:l.dueDay,amount:l.perMonth,status:pd?'paid':(l.pass&&l.pass[m]?'pass':'pending'),prepaid:false,notes:'Credit · remaining '+peso(remaining(l))+' (auto)'});
+      r.push({kind:'l',id:l.id,name:'💳 '+l.name,day:l.dueDay,amount:l.perMonth,status:pd?'paid':(l.pass&&l.pass[m]?'pass':'pending'),prepaid:false,notes:'Credit · remaining '+peso(remaining(l))+' (auto)',src:loanSrc(l)});
     }
+  });
+  S.allocs.forEach(a=>{
+    if(!allocActive(a,m))return;
+    r.push({kind:'a',id:a.id,name:'🎯 '+a.name+' → '+fundName(a.fundId),day:a.day||1,amount:allocAmt(a,m),status:(a.status&&a.status[m])||'pending',prepaid:false,notes:'Allocation (auto from Allocations)',src:allocSrc(a,m),exclude:a.fundId});
   });
   return r.sort((a,b)=>a.day-b.day);
 }
@@ -213,42 +247,48 @@ function vDash(){
   const owed=sum(S.loans.filter(l=>!l.done),remaining);
   const rows=rowsFor(UI.month);
   const pd=sum(rows.filter(r=>r.status==='paid'),r=>r.amount),pn=sum(rows.filter(r=>r.status==='pending'),r=>r.amount),ps=sum(rows.filter(r=>r.status==='pass'),r=>r.amount);
-  const ded=sum(S.deductions.filter(d=>d.date.startsWith(UI.month)&&!d.returned),d=>d.amount);
+  const ded=dedIn(UI.month),dedS=salDedIn(UI.month);
   const y=UI.month.slice(0,4);const ml=[],al=[],dl=[];
   for(let i=1;i<=12;i++){const m=y+'-'+pad(i);ml.push(MN[i-1]);al.push(allocIn(m));dl.push(dedIn(m))}
   const up=rows.filter(r=>r.status==='pending').slice(0,6);
-  const goals=S.allocs.filter(a=>!a.done&&UI.month>=a.startMonth);
+  const goals=S.allocs.filter(a=>allocActive(a,UI.month));
   return monthNav()+`<div class="grid">
    <div class="card stat"><div class="mu">💼 Total Funds</div><div class="big">${peso(total)}</div></div>
    <div class="card stat"><div class="mu">💳 Total Owed (loans & credit)</div><div class="big">${peso(owed)}</div></div>
    <div class="card stat"><div class="mu">🧾 ${mLabel(UI.month)}</div><div>Paid <b class="pos">${peso(pd)}</b></div><div>Pending <b style="color:var(--wa)">${peso(pn)}</b></div><div>Pass <b class="mu">${peso(ps)}</b></div></div>
    <div class="card stat"><div class="mu">💵 Salary ${mLabel(UI.month)}</div><div class="big">${peso(salIn(UI.month))}</div></div>
    <div class="card stat"><div class="mu">✅ Left from salary (after expenses & allocations)</div><div class="big ${budget(UI.month).left<0?'neg':'pos'}">${budget(UI.month).left<0?'− ':''}${peso(Math.abs(budget(UI.month).left))}</div></div>
-   <div class="card stat"><div class="mu">🔻 Deducted this month</div><div class="big">${peso(ded)}</div></div></div>
+   <div class="card stat"><div class="mu">🔻 Deducted this month</div><div class="big">${peso(ded+dedS)}</div><div class="mu">Funds ${peso(ded)} · Salary ${peso(dedS)}</div></div></div>
   <div class="grid">
    <div class="card"><b>Where my money is</b>${donut(S.funds.map(f=>({label:f.name,value:fundTotal(f)})))}</div>
    <div class="card"><b>Allocated vs Deducted ${y}</b>${bars(ml,al,dl)}</div>
    <div class="card"><b>🔔 Upcoming dues</b>${up.length?up.map(r=>`<div>${MN[+UI.month.slice(5)-1]} ${r.day} · ${esc(r.name)} · <b>${peso(r.amount)}</b></div>`).join(''):'<div class="empty">Nothing pending 🎉</div>'}</div></div>
   <div class="grid">
-   <div class="card"><b>🎯 Goal progress (${mLabel(UI.month)})</b>${goals.length?goals.map(a=>{const p=num((a.puts||{})[UI.month]);return `<div style="margin-top:8px">${esc(a.name)} <span class="mu">${peso(p)} / ${peso(a.fixed)}</span>${prog(p,a.fixed)}</div>`}).join(''):'<div class="empty">No allocations yet</div>'}</div>
+   <div class="card"><b>🎯 Goal progress (${mLabel(UI.month)})</b>${goals.length?goals.map(a=>{const p=num((a.puts||{})[UI.month]),t=allocAmt(a,UI.month);return `<div style="margin-top:8px">${esc(a.name)} <span class="mu">${peso(p)} / ${peso(t)}</span>${prog(p,t)}</div>`}).join(''):'<div class="empty">No allocations yet</div>'}</div>
    <div class="card"><b>💳 Loan payoff progress</b>${S.loans.filter(l=>!l.done).length?S.loans.filter(l=>!l.done).map(l=>`<div style="margin-top:8px">${esc(l.name)} <span class="mu">${peso(paidAmt(l))} / ${peso(l.total)}</span>${prog(paidAmt(l),l.total)}</div>`).join(''):'<div class="empty">No loans yet</div>'}</div></div>`;
 }
 const allocIn=m=>sum(S.allocs,a=>(a.puts||{})[m]);
 const salIn=m=>sum((S.salaries||[]).filter(s=>s.date.startsWith(m)),s=>s.amount);
 function budgetOwn(m){
-  const rows=rowsFor(m),t=s=>sum(rows.filter(r=>r.status===s),r=>r.amount);
-  const al=S.allocs.filter(a=>!a.done&&m>=a.startMonth);
-  const paid=t('paid'),pend=t('pending'),pass=t('pass');
-  const planned=sum(al,a=>a.fixed),put=sum(al,a=>(a.puts||{})[m]);
-  return {sal:salIn(m),paid,pend,pass,exp:paid+pend,planned,put};
+  const rows=rowsFor(m);
+  const inM=d=>!d.returned&&d.date.startsWith(m);
+  /* money taken out of salary this month (paid expenses, loan payments, allocations chosen "Salary" + manual salary deductions) */
+  const sd=S.deductions.filter(d=>d.fundId==='salary'&&inM(d));
+  const salDed=sum(sd,d=>d.amount),salAlloc=sum(sd.filter(d=>d.allocKey),d=>d.amount);
+  /* money paid from banks/funds (does not touch salary) */
+  const paidFund=sum(S.deductions.filter(d=>d.fundId!=='salary'&&inM(d)&&(d.expKey||d.paymentId||d.allocKey)),d=>d.amount);
+  const pendSal=sum(rows.filter(r=>r.status==='pending'&&r.src==='salary'),r=>r.amount);
+  const pass=sum(rows.filter(r=>r.status==='pass'),r=>r.amount);
+  const hold=sum(rows.filter(r=>r.src==='hold'&&r.status!=='pass'),r=>r.amount);
+  return {sal:salIn(m),salDed,salAlloc,paidFund,pendSal,pass,hold,exp:salDed+pendSal};
 }
 /* Whatever is left at the end of a month rolls over into the next month, starting from the first month with salary. */
 function budget(m){
   const first=(S.salaries||[]).map(s=>s.date.slice(0,7)).sort()[0];
   let carry=0;
-  if(first&&m>first){for(let k=first,n=0;k<m&&n<600;k=mAdd(k,1),n++){const o=budgetOwn(k);carry+=o.sal-o.paid-o.put}}
+  if(first&&m>first){for(let k=first,n=0;k<m&&n<600;k=mAdd(k,1),n++){const o=budgetOwn(k);carry+=o.sal-o.salDed}}
   const b=budgetOwn(m);
-  b.carry=carry;b.avail=carry+b.sal;b.left=b.avail-b.exp-b.planned;
+  b.carry=carry;b.avail=carry+b.sal;b.left=b.avail-b.exp;
   return b;
 }
 function budgetCard(m){
@@ -259,10 +299,11 @@ function budgetCard(m){
    ${line('↩️ Left from '+mLabel(mAdd(m,-1)),Math.abs(b.carry),b.carry<0?'neg':'pos',b.carry<0?'− ':'')}
    ${line('💵 Salary received ('+mLabel(m)+' only)',b.sal,'pos','+ ')}
    ${line('<b>= Total available</b>',Math.abs(b.avail),b.avail<0?'neg':'',b.avail<0?'− ':'')}
-   ${line('🧾 Expenses (Paid '+peso(b.paid)+' + Pending '+peso(b.pend)+')',b.exp,'neg','− ')}
-   ${line('🎯 Allocations (fixed per month)',b.planned,'neg','− ')}
+   ${line('🧾 Expenses paid from salary',b.salDed-b.salAlloc,'neg','− ')}
+   ${line('🎯 Allocations paid from salary',b.salAlloc,'neg','− ')}
+   ${line('⏳ Pending (planned, from salary)',b.pendSal,'neg','− ')}
    <tr><td><b>✅ Left from salary</b></td><td style="text-align:right;font-size:18px"><b class="${b.left<0?'neg':'pos'}">${b.left<0?'− ':''}${peso(Math.abs(b.left))}</b></td></tr></table>
-  <p class="mu">Passed expenses (${peso(b.pass)}) are not counted. Allocations actually put in so far: ${peso(b.put)}. Salary is this month only, not the whole year. Money left unspent in earlier months rolls over: past months count only what you actually Paid and actually put into allocations, starting from your first salary entry. This month also counts Pending expenses and fixed allocations, so you see what will be left.</p></div>`;
+  <p class="mu">Only expenses you choose to pay from <b>Salary</b> reduce it. Paid from banks/funds this month: ${peso(b.paidFund)} (not counted here). Passed items (${peso(b.pass)}) and items on Hold (${peso(b.hold)}) are not deducted anywhere. Salary is this month only. Money left unspent in earlier months rolls over (past months count only what was actually taken from salary). This month also counts Pending items you plan to pay from salary, so you see what will be left.</p></div>`;
 }
 
 function vSal(){
@@ -279,7 +320,8 @@ function vSal(){
   ${budgetCard(m)}
   <div class="card"><b>📆 ${y} so far</b><p>Total salary ${y}: <b class="pos">${peso(sum(yr,s=>s.amount))}</b></p>${Object.keys(byJobYear).length?`<p class="mu">${Object.entries(byJobYear).map(([j,v])=>esc(j)+' <b>'+peso(v)+'</b>').join(' · ')}</p>`:''}</div>`;
 }
-const dedIn=m=>sum(S.deductions.filter(d=>d.date.startsWith(m)&&!d.returned),d=>d.amount);
+const dedIn=m=>sum(S.deductions.filter(d=>d.fundId!=='salary'&&d.date.startsWith(m)&&!d.returned),d=>d.amount);
+const salDedIn=m=>sum(S.deductions.filter(d=>d.fundId==='salary'&&d.date.startsWith(m)&&!d.returned),d=>d.amount);
 
 function vFunds(){
   const ys=[];for(let y=S.baseYear;y<=Math.max(endYear(),...(S.years||[]));y++)ys.push(y);
@@ -318,7 +360,7 @@ function vLoans(){
     const strip=isL?`<div class="mu" style="margin:8px 0">${Array.from({length:l.months},(_,i)=>{const mm=mAdd(l.startMonth,i);return `<span style="display:inline-block;margin:2px 4px 2px 0;padding:2px 7px;border-radius:10px;border:1px solid var(--bd);${cv.has(mm)?'background:var(--ok);color:#fff;border-color:var(--ok)':''}">${cv.has(mm)?'✔ ':''}${mLabel(mm)}</span>`}).join('')}</div>`:'';
     const pays=l.payments.slice().sort((a,b)=>b.date.localeCompare(a.date)).map(p=>`<tr><td>${esc(p.date)}</td><td>${peso(p.amount)}</td><td>${(p.months||[]).slice().sort().map(mLabel).join(', ')}</td><td>${esc(p.note)}</td><td><button class="btn sm" onclick="A.payEdit('${l.id}','${p.id}')">✏️</button> <button class="btn sm" onclick="A.payDel('${l.id}','${p.id}')">🗑️</button></td></tr>`).join('');
     return `<div class="card loan"><h3>${isL?'🏠':'💳'} ${esc(l.name)} <span class="mu">(${isL?'Loan':'Credit card'})</span> <button class="btn sm" onclick="A.loanEdit('${l.id}')">✏️</button> <button class="btn sm" onclick="A.loanDel('${l.id}')">🗑️</button></h3>
-    <div class="kv"><div>Total<b>${peso(l.total)}</b></div>${isL?`<div>Months to pay<b>${l.months}</b></div><div>Months left<b>${left}</b></div>`:''}<div>Per month<b>${peso(l.perMonth)}</b></div><div>Due day<b>${l.dueDay}</b></div><div>Paid so far<b class="pos">${peso(paidAmt(l))}</b></div><div>Remaining<b class="neg">${peso(remaining(l))}</b></div><div>Next due<b>${nd}</b></div><div>Pay from<b>${l.fundId?esc(fundName(l.fundId)):'tracked only'}</b></div></div>
+    <div class="kv"><div>Total<b>${peso(l.total)}</b></div>${isL?`<div>Months to pay<b>${l.months}</b></div><div>Months left<b>${left}</b></div>`:''}<div>Per month<b>${peso(l.perMonth)}</b></div><div>Due day<b>${l.dueDay}</b></div><div>Paid so far<b class="pos">${peso(paidAmt(l))}</b></div><div>Remaining<b class="neg">${peso(remaining(l))}</b></div><div>Next due<b>${nd}</b></div><div>Pay from<b>${esc(fundName(loanSrc(l)))}</b></div></div>
     ${prog(paidAmt(l),l.total)}${strip}
     <div class="row" style="justify-content:flex-start"><button class="btn pri" onclick="A.pay('${l.id}',1)">Record payment</button>${isL?`<button class="btn" onclick="A.pay('${l.id}',2)">Pay advance</button>`:''}<button class="btn" onclick="A.loanDone('${l.id}')">Mark done</button></div>
     ${remaining(l)<=0?'<p class="pos">Fully paid 🎉 — mark it done to move it to History.</p>':''}
@@ -330,37 +372,47 @@ function vExp(){
   const rows=rowsFor(UI.month);
   const t=s=>sum(rows.filter(r=>r.status===s),r=>r.amount);
   const body=rows.map(r=>{
-    const st=['paid','pending','pass'].map(s=>`<button class="st ${s} ${r.status===s?'on':''}" onclick="A.setSt('${r.kind}','${r.id}','${s}')">${s[0].toUpperCase()+s.slice(1)}</button>`).join('');
-    const acts=r.kind==='e'?`<button class="btn sm" title="Pay ahead" onclick="A.prepay('${r.id}')">⏩</button> <button class="btn sm" onclick="A.expEdit('${r.id}')">✏️</button> <button class="btn sm" onclick="A.expDel('${r.id}')">🗑️</button> <button class="btn sm" title="Done: stop for good" onclick="A.expDone('${r.id}')">✅</button>`:`<button class="btn sm" onclick="UI.tab='loans';render()">Open</button>`;
-    return `<tr><td>${MN[+UI.month.slice(5)-1]} ${r.day}</td><td><b>${esc(r.name)}</b>${r.prepaid?' <span class="mu">· Prepaid ✔</span>':''}</td><td>${peso(r.amount)}</td><td>${st}</td><td>${esc(r.notes)}</td><td>${acts}</td></tr>`}).join('');
-  return monthNav()+`<div class="card"><div class="wrap"><table><tr><th>Date</th><th>Expense</th><th>Amount</th><th>Status</th><th>Notes</th><th></th></tr>${body||'<tr><td colspan="6" class="empty">No expenses this month.</td></tr>'}</table></div>
+    const st=['paid','pass'].map(s=>`<button class="st ${s} ${r.status===s?'on':''}" title="${r.status===s?'Click again to undo':''}" onclick="A.setSt('${r.kind}','${r.id}','${r.status===s?'pending':s}')">${s==='paid'?'Paid':'Pass'}</button>`).join('')+(r.status==='pending'?' <span class="mu" title="Not paid yet">⏳</span>':'')+(r.status==='paid'&&r.src==='hold'?' <span style="color:var(--wa)" title="Nothing is deducted until you choose Salary or a fund">⏸ on hold</span>':'');
+    const src=(r.kind==='e'||r.kind==='a')?`<select style="width:auto;padding:3px 6px" title="Where the money comes from" onchange="A.setSrc('${r.kind}','${r.id}',this.value)">${holdOpts().filter(o=>o.v!==r.exclude).map(o=>`<option value="${esc(o.v)}" ${o.v===r.src?'selected':''}>${esc(o.t)}</option>`).join('')}</select>`:`<span class="mu">${esc(fundName(r.src))} <span title="Change in Loans & Credits → edit">(set in loan)</span></span>`;
+    const acts=r.kind==='e'?`<button class="btn sm" title="Pay ahead" onclick="A.prepay('${r.id}')">⏩</button> <button class="btn sm" onclick="A.expEdit('${r.id}')">✏️</button> <button class="btn sm" onclick="A.expDel('${r.id}')">🗑️</button> <button class="btn sm" title="Done: stop for good" onclick="A.expDone('${r.id}')">✅</button>`:`<button class="btn sm" onclick="UI.tab='${r.kind==='a'?'alloc':'loans'}';render()">Open</button>`;
+    return `<tr><td>${MN[+UI.month.slice(5)-1]} ${r.day}</td><td><b>${esc(r.name)}</b>${r.prepaid?' <span class="mu">· Prepaid ✔</span>':''}</td><td>${peso(r.amount)}</td><td>${st}</td><td>${src}</td><td>${esc(r.notes)}</td><td>${acts}</td></tr>`}).join('');
+  return monthNav()+`<div class="card"><div class="wrap"><table><tr><th>Date</th><th>Expense</th><th>Amount</th><th>Paid / Pass</th><th>Deduct from</th><th>Notes</th><th></th></tr>${body||'<tr><td colspan="7" class="empty">No expenses this month.</td></tr>'}</table></div>
    <div class="row" style="justify-content:flex-start"><button class="btn pri" onclick="A.expAdd()">+ Add Expense</button></div>
    <p>🟢 Paid <b>${peso(t('paid'))}</b> · 🟡 Pending <b>${peso(t('pending'))}</b> · ⚪ Pass <b>${peso(t('pass'))}</b></p>
-   <p class="mu">Expenses repeat every month. Paid / Pending / Pass only affect that month. ✅ Done stops it for good. ⏩ pays ahead. Paid expenses never change your funds — use Deductions for that.</p></div>`+budgetCard(UI.month);
+   <p class="mu">Expenses repeat every month. Click <b>Paid</b> or <b>Pass</b> (click again to undo; ⏳ = not paid yet). When you click Paid, the amount is taken from what you chose in <b>Deduct from</b>: <b>💵 Salary</b> lowers your salary budget, a bank/fund lowers that fund, and <b>⏸ Hold</b> deducts nothing until you change it. Pass deducts nothing. It is listed in the Deductions tab. 🎯 rows are your Allocations for this month (same buttons). ✅ Done stops an expense for good. ⏩ pays ahead.</p></div>`+budgetCard(UI.month);
 }
 
 function vAlloc(){
-  const m=UI.month;
-  const body=S.allocs.filter(a=>!a.done&&m>=a.startMonth).map(a=>{
-    const p=num((a.puts||{})[m]),gap=p-num(a.fixed);
-    return `<tr><td><b>${esc(a.name)}</b></td><td>${esc(fundName(a.fundId))}</td><td>${peso(a.fixed)}</td>
-     <td><input type="number" step="any" value="${p}" onchange="A.put('${a.id}',this.value)"> <button class="btn sm" title="Fill with fixed amount" onclick="A.put('${a.id}',${num(a.fixed)})">Fill</button></td>
-     <td>${gap>=0?'<span class="pos">✔ Complete</span>':'<span class="neg">⚠ '+peso(gap)+'</span>'}</td><td><button class="btn sm" onclick="A.allocEdit('${a.id}')">✏️</button> <button class="btn sm" onclick="A.allocDel('${a.id}')">🗑️</button></td></tr>`}).join('');
-  return monthNav()+`<div class="card"><div class="wrap"><table><tr><th>For</th><th>Fund</th><th>Fixed / month</th><th>Actually put in</th><th>Status</th><th></th></tr>${body||'<tr><td colspan="6" class="empty">No allocations yet.</td></tr>'}</table></div>
-   <div class="row" style="justify-content:flex-start"><button class="btn pri" onclick="A.allocAdd()">+ Add Allocation</button></div>
-   <p class="mu">What you put in is added to the fund's current total and to the Yearly tab automatically. The fixed amount repeats every month from its start month.</p></div>`+budgetCard(UI.month);
+  const m=UI.month,Y=+m.slice(0,4);
+  const list=S.allocs.filter(a=>allocActive(a,m));
+  let tot=0,paid=0;
+  const body=list.map(a=>{
+    const st=(a.status&&a.status[m])||'pending',src=allocSrc(a,m),amt=allocAmt(a,m);
+    tot+=amt;if(st==='paid'&&src!=='hold')paid+=amt;
+    const btn=['paid','pass'].map(s=>`<button class="st ${s} ${st===s?'on':''}" title="${st===s?'Click again to undo':''}" onclick="A.setSt('a','${a.id}','${st===s?'pending':s}')">${s==='paid'?'Paid':'Pass'}</button>`).join('');
+    const sel=`<select style="width:auto;padding:3px 6px" onchange="A.setSrc('a','${a.id}',this.value)">${holdOpts().filter(o=>o.v!==a.fundId).map(o=>`<option value="${esc(o.v)}" ${o.v===src?'selected':''}>${esc(o.t)}</option>`).join('')}</select>`;
+    const note=st==='paid'?(src==='hold'?'<span style="color:var(--wa)">⏸ On hold — choose Salary or a fund</span>':'<span class="pos">✔ Paid from '+esc(fundName(src))+'</span>'):st==='pass'?'<span class="mu">Skipped — nothing deducted</span>':(src==='hold'?'<span class="mu">⏸ On hold</span>':'<span class="mu">⏳ Waiting</span>');
+    return `<tr><td><b>${esc(a.name)}</b></td><td>${esc(fundName(a.fundId))}</td><td>${peso(amt)}</td><td>${btn}</td><td>${sel}</td><td>${note}</td>
+     <td><button class="btn sm" onclick="A.allocEdit('${a.id}')">✏️</button> <button class="btn sm" onclick="A.allocDel('${a.id}')">🗑️</button></td></tr>`}).join('');
+  const prevHas=S.allocs.some(a=>!a.done&&a.year===Y-1);
+  return monthNav()+`<div class="card"><div class="mu" style="margin-bottom:6px">Allocations for <b>${Y}</b> — set once, they appear every month of the year.</div>
+   ${(!list.length&&prevHas)?`<p>No allocations set for ${Y} yet. <button class="btn pri" onclick="A.allocCopy(${Y-1})">Copy ${Y-1} allocations to ${Y}</button></p>`:''}
+   <div class="wrap"><table><tr><th>For</th><th>Into fund</th><th>Amount</th><th>Paid / Pass</th><th>Deduct from</th><th>Status</th><th></th></tr>${body||'<tr><td colspan="7" class="empty">No allocations for this year yet.</td></tr>'}</table></div>
+   <div class="row" style="justify-content:flex-start"><button class="btn pri" onclick="A.allocAdd()">+ Add Allocation</button>${list.length?`<button class="btn" onclick="A.allocCopy(${Y})">Copy ${Y} to ${Y+1}</button>`:''}</div>
+   ${list.length?`<p>${mLabel(m)}: total <b>${peso(tot)}</b> · paid <b class="pos">${peso(paid)}</b></p>`:''}
+   <p class="mu">Click <b>Paid</b> or <b>Pass</b> for the month, then choose <b>Deduct from</b>: <b>💵 Salary</b> takes it from your salary budget, a <b>fund</b> takes it from that fund, <b>⏸ Hold</b> deducts nothing yet. The money is added to the fund in <b>Into fund</b> only when it is Paid and not on Hold. <b>Pass</b> = nothing deducted or added anywhere. The same rows also show in the Expenses tab.</p></div>`+budgetCard(UI.month);
 }
 
 function vDed(){
   const list=S.deductions.filter(d=>d.date.startsWith(UI.month)).sort((a,b)=>a.date.localeCompare(b.date));
   const body=list.map(d=>`<tr><td>${esc(d.date)}</td><td>${esc(fundName(d.fundId))}</td><td class="neg">− ${peso(d.amount)}</td><td>${esc(d.reason)}</td><td>${esc(d.notes)}</td>
    <td>${d.toReturn?(d.returned?'<span class="pos">Returned ✔</span>':`<button class="btn sm" onclick="A.ret('${d.id}')">Mark returned</button>`):'—'}</td>
-   <td>${d.paymentId?'<span class="mu">auto</span>':`<button class="btn sm" onclick="A.dedEdit('${d.id}')">✏️</button> <button class="btn sm" onclick="A.dedDel('${d.id}')">🗑️</button>`}</td></tr>`).join('');
+   <td>${(d.paymentId||d.expKey||d.allocKey)?'<span class="mu" title="Created automatically — change it from Expenses or Loans">auto</span>':`<button class="btn sm" onclick="A.dedEdit('${d.id}')">✏️</button> <button class="btn sm" onclick="A.dedDel('${d.id}')">🗑️</button>`}</td></tr>`).join('');
   const owe=S.deductions.filter(d=>d.toReturn&&!d.returned);
-  return monthNav()+`<div class="card"><div class="wrap"><table><tr><th>Date</th><th>Fund</th><th>Amount</th><th>Reason</th><th>Notes</th><th>To return?</th><th></th></tr>${body||'<tr><td colspan="7" class="empty">No deductions this month.</td></tr>'}</table></div>
+  return monthNav()+`<div class="card"><div class="wrap"><table><tr><th>Date</th><th>Taken from</th><th>Amount</th><th>Reason</th><th>Notes</th><th>To return?</th><th></th></tr>${body||'<tr><td colspan="7" class="empty">No deductions this month.</td></tr>'}</table></div>
    <div class="row" style="justify-content:flex-start"><button class="btn pri" onclick="A.dedAdd()">+ Add Deduction</button></div>
-   <p>Total deducted this month: <b>${peso(dedIn(UI.month))}</b>${owe.length?` · Still to return (all time): <b>${peso(sum(owe,d=>d.amount))}</b>`:''}</p>
-   <p class="mu">Money only leaves a fund when you add it here. It lowers that fund's current total right away.</p></div>`;
+   <p>Total deducted this month: <b>${peso(dedIn(UI.month)+salDedIn(UI.month))}</b> · from funds <b>${peso(dedIn(UI.month))}</b> · from 💵 salary <b>${peso(salDedIn(UI.month))}</b>${owe.length?` · Still to return (all time): <b>${peso(sum(owe,d=>d.amount))}</b>`:''}</p>
+   <p class="mu">Expenses you mark Paid appear here automatically. A deduction from a fund lowers that fund's current total; a deduction from 💵 Salary lowers the salary left in the budget.</p></div>`;
 }
 
 function vYear(){
@@ -403,7 +455,7 @@ const A={
   fundBase(id,v){S.funds.find(f=>f.id===id).base=num(v);save()},
   fundAdd(){const sy=Math.max(S.baseYear,(UI.tab==='funds'&&UI.fundYear)||S.baseYear);form('Add fund',[{k:'name',label:'Name'},{k:'type',label:'Type (Bank, E-wallet, Cash...)',value:'Bank'},{k:'purpose',label:'Purpose'},{k:'base',label:'Amount already saved in '+sy,type:'number',value:0}],o=>{if(!o.name.trim())return;S.funds.push({id:uid(),name:o.name.trim(),type:o.type,purpose:o.purpose,base:o.base,startYear:sy});save()})},
   fundEdit(id){const f=S.funds.find(x=>x.id===id);form('Edit fund',[{k:'name',label:'Name',value:f.name},{k:'type',label:'Type',value:f.type},{k:'purpose',label:'Purpose',value:f.purpose},{k:'base',label:'Starting amount ('+startYr(f)+')',type:'number',value:f.base}],o=>{Object.assign(f,{name:o.name,type:o.type,purpose:o.purpose,base:o.base});save()})},
-  fundDel(id){const f=S.funds.find(x=>x.id===id);if(!confirm('Delete "'+f.name+'"? Its allocations and deductions will also be removed.'))return;S.funds=S.funds.filter(x=>x.id!==id);S.allocs=S.allocs.filter(a=>a.fundId!==id);S.deductions=S.deductions.filter(d=>d.fundId!==id);S.loans.forEach(l=>{if(l.fundId===id)l.fundId=''});save()},
+  fundDel(id){const f=S.funds.find(x=>x.id===id);if(!confirm('Delete "'+f.name+'"? Its allocations and deductions will also be removed.'))return;const gone=S.allocs.filter(a=>a.fundId===id).map(a=>a.id);S.funds=S.funds.filter(x=>x.id!==id);S.allocs=S.allocs.filter(a=>a.fundId!==id);S.deductions=S.deductions.filter(d=>d.fundId!==id&&!(d.allocKey&&gone.includes(d.allocKey.split('|')[0])));S.loans.forEach(l=>{if(l.fundId===id)l.fundId=''});save()},
   fundHist(id){const f=S.funds.find(x=>x.id===id);const ev=[];
     S.allocs.filter(a=>a.fundId===id).forEach(a=>Object.entries(a.puts||{}).forEach(([m,v])=>{if(num(v))ev.push([m+'-01','Allocation: '+a.name,num(v)])}));
     S.deductions.filter(d=>d.fundId===id).forEach(d=>ev.push([d.date,'Deduction: '+d.reason+(d.returned?' (returned)':''),d.returned?0:-num(d.amount)]));
@@ -416,12 +468,12 @@ const A={
 
   /* loans */
   loanFields(l){l=l||{type:'loan',name:'',total:0,months:12,perMonth:0,dueDay:1,startMonth:curM,fundId:''};
-    return [{k:'name',label:'Name',value:l.name},{k:'type',label:'Type',type:'select',options:[{v:'loan',t:'Loan (fixed months)'},{v:'credit',t:'Credit card (no fixed months)'}],value:l.type},{k:'total',label:'Total amount / credit',type:'number',value:l.total},{k:'months',label:'Months to pay (loans only)',type:'number',value:l.months},{k:'perMonth',label:'Amount to pay every month',type:'number',value:l.perMonth},{k:'dueDay',label:'Due day of month (1-31)',type:'number',value:l.dueDay},{k:'startMonth',label:'First payment month',type:'month',value:l.startMonth},{k:'fundId',label:'Pay from fund (optional: deducts automatically)',type:'select',options:[{v:'',t:'— tracked only —'}].concat(fundOpts()),value:l.fundId||''}]},
+    return [{k:'name',label:'Name',value:l.name},{k:'type',label:'Type',type:'select',options:[{v:'loan',t:'Loan (fixed months)'},{v:'credit',t:'Credit card (no fixed months)'}],value:l.type},{k:'total',label:'Total amount / credit',type:'number',value:l.total},{k:'months',label:'Months to pay (loans only)',type:'number',value:l.months},{k:'perMonth',label:'Amount to pay every month',type:'number',value:l.perMonth},{k:'dueDay',label:'Due day of month (1-31)',type:'number',value:l.dueDay},{k:'startMonth',label:'First payment month',type:'month',value:l.startMonth},{k:'fundId',label:'Pay from (deducts automatically)',type:'select',options:[{v:'',t:'💵 Salary'}].concat(fundOpts()),value:l.fundId||''}]},
   loanAdd(){form('Add loan / credit',A.loanFields(),o=>{if(!o.name.trim())return;S.loans.push(Object.assign(o,{id:uid(),payments:[],pass:{},done:false,months:Math.round(o.months),dueDay:Math.min(31,Math.max(1,Math.round(o.dueDay)||1))}));save()})},
   loanEdit(id){const l=S.loans.find(x=>x.id===id);form('Edit loan / credit',A.loanFields(l),o=>{Object.assign(l,o,{months:Math.round(o.months),dueDay:Math.min(31,Math.max(1,Math.round(o.dueDay)||1))});save()})},
   loanDel(id){const l=S.loans.find(x=>x.id===id);if(!confirm('Delete "'+l.name+'" and its payment history?'))return;S.deductions=S.deductions.filter(d=>!l.payments.some(p=>p.id===d.paymentId));S.loans=S.loans.filter(x=>x.id!==id);save()},
   loanDone(id){const l=S.loans.find(x=>x.id===id);if(!confirm('Mark "'+l.name+'" as done? It leaves the list and future months (you can restore it in History).'))return;l.done=true;save()},
-  addPayment(l,p){p.id=uid();l.payments.push(p);if(l.fundId){const d={id:uid(),date:p.date,fundId:l.fundId,amount:p.amount,reason:'Payment: '+l.name,notes:p.note||'',toReturn:false,returned:false,paymentId:p.id};S.deductions.push(d)}},
+  addPayment(l,p){p.id=uid();l.payments.push(p);S.deductions.push({id:uid(),date:p.date,fundId:loanSrc(l),amount:p.amount,reason:'Payment: '+l.name,notes:p.note||'',toReturn:false,returned:false,paymentId:p.id})},
   payMonths(first,n){const a=[];for(let k=0;k<Math.max(1,Math.round(n)||1);k++)a.push(mAdd(first,k));return a},
   /* returns true if OK to go ahead with these months */
   payCheck(l,months,skipId){
@@ -458,7 +510,11 @@ const A={
 
   /* expenses */
   setSt(kind,id,st){const m=UI.month;
-    if(kind==='e'){const e=S.expenses.find(x=>x.id===id);e.status=e.status||{};e.status[m]=st;if(st!=='paid'&&e.prepaid)delete e.prepaid[m];save();return}
+    if(kind==='a'){const a=S.allocs.find(x=>x.id===id);a.status=a.status||{};a.status[m]=st;A.syncAlloc(a);save();return}
+    if(kind==='e'){const e=S.expenses.find(x=>x.id===id);e.status=e.status||{};e.status[m]=st;
+      if(st==='paid'){e.paidFrom=e.paidFrom||{};e.paidFrom[m]=effSrc(e,m)}
+      if(st!=='paid'&&e.prepaid)delete e.prepaid[m];
+      A.syncExp(e);save();return}
     const l=S.loans.find(x=>x.id===id),row=rowsFor(m).find(r=>r.kind==='l'&&r.id===id);
     if(st==='paid'){if(row&&row.status==='paid')return;
       const d=m===curM?todayStr:m+'-'+pad(Math.min(28,l.dueDay));
@@ -471,30 +527,66 @@ const A={
         if(!p.months.length){l.payments=l.payments.filter(x=>x.id!==p.id);S.deductions=S.deductions.filter(x=>x.paymentId!==p.id)}
         else if(dd)dd.amount=p.amount}}
     if(st==='pass')l.pass[m]=true;else delete l.pass[m];save()},
-  expFields(e){e=e||{name:'',amount:0,day:+todayStr.slice(8),notes:'',repeat:true};return [{k:'name',label:'Expense',value:e.name},{k:'amount',label:'Amount',type:'number',value:e.amount},{k:'day',label:'Day of month',type:'number',value:e.day},{k:'notes',label:'Notes',type:'textarea',value:e.notes},{k:'repeat',label:'Repeats monthly',type:'checkbox',value:e.repeat}]},
-  expAdd(){form('Add expense',A.expFields(),o=>{if(!o.name.trim())return;S.expenses.push({id:uid(),name:o.name.trim(),amount:o.amount,day:Math.min(31,Math.max(1,Math.round(o.day)||1)),notes:o.notes,repeat:o.repeat,startMonth:UI.month,status:{},over:{},prepaid:{}});save()})},
+  /* Make the Deductions list match the months an expense is marked Paid (one entry per paid month). */
+  syncExp(e){
+    const want={};
+    Object.entries(e.status||{}).forEach(([m,s])=>{if(s==='paid'&&!(e.doneFrom&&m>=e.doneFrom)&&effSrc(e,m)!=='hold')want[e.id+'|'+m]=m});
+    S.deductions=S.deductions.filter(d=>!(d.expKey&&d.expKey.startsWith(e.id+'|')&&!want[d.expKey]));
+    Object.entries(want).forEach(([key,m])=>{
+      const amt=(e.over&&e.over[m]!=null)?e.over[m]:e.amount;
+      const src=effSrc(e,m);
+      const d=S.deductions.find(x=>x.expKey===key);
+      if(d){d.fundId=src;d.amount=amt;d.reason='Expense: '+e.name}
+      else S.deductions.push({id:uid(),date:m===curM?todayStr:m+'-'+pad(Math.min(28,e.day||1)),fundId:src,amount:amt,reason:'Expense: '+e.name,notes:'',toReturn:false,returned:false,expKey:key})});
+  },
+  setSrc(kind,id,v){
+    if(kind==='a'){const a=S.allocs.find(x=>x.id===id);a.src=a.src||{};a.src[UI.month]=v;if(v!=='hold')a.source=v;A.syncAlloc(a);save();return}
+    const e=S.expenses.find(x=>x.id===id);e.paidFrom=e.paidFrom||{};e.paidFrom[UI.month]=v;if(v!=='hold')e.source=v;A.syncExp(e);save()},
+  /* Allocations: a month that is Paid and not on Hold adds the amount to the target fund and takes it from Salary or the chosen fund. */
+  syncAlloc(a){
+    const want={};
+    Object.entries(a.status||{}).forEach(([m,s])=>{if(s==='paid'&&allocActive(a,m)&&allocSrc(a,m)!=='hold'&&allocAmt(a,m)>0)want[a.id+'|'+m]=m});
+    S.deductions=S.deductions.filter(d=>!(d.allocKey&&d.allocKey.startsWith(a.id+'|')&&!want[d.allocKey]));
+    a.puts={};
+    Object.entries(want).forEach(([key,m])=>{
+      const amt=allocAmt(a,m),src=allocSrc(a,m),reason='Allocation: '+a.name+' → '+fundName(a.fundId);
+      a.puts[m]=amt;
+      const d=S.deductions.find(x=>x.allocKey===key);
+      if(d){d.fundId=src;d.amount=amt;d.reason=reason}
+      else S.deductions.push({id:uid(),date:m===curM?todayStr:m+'-'+pad(Math.min(28,a.day||1)),fundId:src,amount:amt,reason,notes:'',toReturn:false,returned:false,allocKey:key})});
+  },
+  expFields(e){e=e||{name:'',amount:0,day:+todayStr.slice(8),notes:'',repeat:true,source:'salary'};return [{k:'name',label:'Expense',value:e.name},{k:'amount',label:'Amount',type:'number',value:e.amount},{k:'day',label:'Day of month',type:'number',value:e.day},{k:'source',label:'Deduct from when paid',type:'select',options:holdOpts(),value:e.source||'salary'},{k:'notes',label:'Notes',type:'textarea',value:e.notes},{k:'repeat',label:'Repeats monthly',type:'checkbox',value:e.repeat}]},
+  expAdd(){form('Add expense',A.expFields(),o=>{if(!o.name.trim())return;S.expenses.push({id:uid(),name:o.name.trim(),amount:o.amount,day:Math.min(31,Math.max(1,Math.round(o.day)||1)),notes:o.notes,repeat:o.repeat,source:o.source,startMonth:UI.month,status:{},over:{},prepaid:{},paidFrom:{}});save()})},
   expEdit(id){const e=S.expenses.find(x=>x.id===id);const cur=Object.assign({},e,{amount:(e.over&&e.over[UI.month]!=null)?e.over[UI.month]:e.amount});
     const f=A.expFields(cur);f.push({k:'future',label:'Apply new amount to later months too',type:'checkbox',value:true});
     form('Edit expense',f,o=>{e.name=o.name;e.day=Math.min(31,Math.max(1,Math.round(o.day)||1));e.notes=o.notes;e.repeat=o.repeat;e.over=e.over||{};
       if(o.future){Object.keys(e.over).forEach(k=>{if(k>=UI.month)delete e.over[k]});if(e.startMonth===UI.month||o.amount!==e.amount){if(UI.month===e.startMonth)e.amount=o.amount;else{e.over[UI.month]=o.amount;for(let i=1;i<=60;i++)e.over[mAdd(UI.month,i)]=o.amount}}}
       else e.over[UI.month]=o.amount;
-      save()},'Name, day and notes change for all months. The amount follows the box below.')},
-  expDel(id){const e=S.expenses.find(x=>x.id===id);if(!confirm('Delete "'+e.name+'" completely, including past months? (Use ✅ Done to keep the past.)'))return;S.expenses=S.expenses.filter(x=>x.id!==id);save()},
-  expDone(id){const e=S.expenses.find(x=>x.id===id);if(!confirm('Mark "'+e.name+'" as done? It leaves this month and all future months. Past months stay. You can restore it from History.'))return;e.doneFrom=UI.month;save()},
+      e.source=o.source;e.paidFrom=e.paidFrom||{};if((e.status||{})[UI.month]!=='paid')delete e.paidFrom[UI.month];
+      A.syncExp(e);save()},'Name, day and notes change for all months. The amount follows the box below.')},
+  expDel(id){const e=S.expenses.find(x=>x.id===id);if(!confirm('Delete "'+e.name+'" completely, including past months? (Use ✅ Done to keep the past.)'))return;S.expenses=S.expenses.filter(x=>x.id!==id);S.deductions=S.deductions.filter(d=>!(d.expKey&&d.expKey.startsWith(id+'|')));save()},
+  expDone(id){const e=S.expenses.find(x=>x.id===id);if(!confirm('Mark "'+e.name+'" as done? It leaves this month and all future months. Past months stay. You can restore it from History.'))return;e.doneFrom=UI.month;A.syncExp(e);save()},
   prepay(id){const e=S.expenses.find(x=>x.id===id);form('Pay ahead · '+esc(e.name),[{k:'n',label:'How many MORE months ahead (after '+mLabel(UI.month)+')?',type:'number',value:1}],o=>{const n=Math.max(0,Math.round(o.n));e.status=e.status||{};e.prepaid=e.prepaid||{};
-      for(let k=0;k<=n;k++){const m=mAdd(UI.month,k);e.status[m]='paid';if(k>0)e.prepaid[m]=true}
-      if(!e.repeat&&n>0)e.repeat=true;save()},'This month and the next months you choose will be marked Paid.')},
+      e.paidFrom=e.paidFrom||{};
+      for(let k=0;k<=n;k++){const m=mAdd(UI.month,k);e.status[m]='paid';e.paidFrom[m]=effSrc(e,UI.month);if(k>0)e.prepaid[m]=true}
+      if(!e.repeat&&n>0)e.repeat=true;A.syncExp(e);save()},'This month and the next months you choose will be marked Paid.')},
 
   /* allocations */
-  allocFields(a){a=a||{name:'',fundId:(S.funds[0]||{}).id,fixed:0};return [{k:'name',label:'What is it for?',value:a.name},{k:'fundId',label:'Fund',type:'select',options:fundOpts(),value:a.fundId},{k:'fixed',label:'Fixed amount every month',type:'number',value:a.fixed}]},
-  allocAdd(){if(!S.funds.length){alert('Add a fund first (My Funds tab).');return}form('Add allocation',A.allocFields(),o=>{if(!o.name.trim())return;S.allocs.push({id:uid(),name:o.name.trim(),fundId:o.fundId,fixed:o.fixed,startMonth:UI.month,puts:{},done:false});save()})},
-  allocEdit(id){const a=S.allocs.find(x=>x.id===id);form('Edit allocation',A.allocFields(a),o=>{Object.assign(a,o);save()})},
-  allocDel(id){const a=S.allocs.find(x=>x.id===id);if(!confirm('Delete "'+a.name+'" and everything put in it? The fund total will go down by that amount.'))return;S.allocs=S.allocs.filter(x=>x.id!==id);save()},
-  put(id,v){const a=S.allocs.find(x=>x.id===id);a.puts=a.puts||{};a.puts[UI.month]=num(v);save()},
+  allocFields(a){a=a||{name:'',fundId:(S.funds[0]||{}).id,fixed:0,year:+UI.month.slice(0,4),day:1,source:'salary'};
+    return [{k:'name',label:'What is it for?',value:a.name},{k:'fundId',label:'Into fund (where the money goes)',type:'select',options:fundOpts(),value:a.fundId},{k:'fixed',label:'Amount every month',type:'number',value:a.fixed},{k:'year',label:'Year (applies to all 12 months)',type:'number',value:a.year},{k:'day',label:'Day of month',type:'number',value:a.day||1},{k:'source',label:'Default: deduct from',type:'select',options:holdOpts(),value:a.source||'salary'}]},
+  allocClean(o){return {name:o.name.trim(),fundId:o.fundId,fixed:o.fixed,year:Math.round(o.year)||curYr,day:Math.min(31,Math.max(1,Math.round(o.day)||1)),source:o.source}},
+  allocAdd(){if(!S.funds.length){alert('Add a fund first (My Funds tab).');return}form('Add allocation',A.allocFields(),o=>{if(!o.name.trim())return;S.allocs.push(Object.assign(A.allocClean(o),{id:uid(),status:{},src:{},over:{},puts:{},done:false}));save()})},
+  allocEdit(id){const a=S.allocs.find(x=>x.id===id);form('Edit allocation',A.allocFields(a),o=>{if(!o.name.trim())return;Object.assign(a,A.allocClean(o));a.over={};A.syncAlloc(a);save()},'The amount applies to every month of the year. Months already paid are updated too.')},
+  allocDel(id){const a=S.allocs.find(x=>x.id===id);if(!confirm('Delete "'+a.name+'" for '+a.year+'? Its deductions are removed and the money it put into the fund is taken back.'))return;S.allocs=S.allocs.filter(x=>x.id!==id);S.deductions=S.deductions.filter(d=>!(d.allocKey&&d.allocKey.startsWith(id+'|')));save()},
+  allocCopy(Y){const n=Y+1;let c=0;S.allocs.filter(a=>!a.done&&a.year===Y).forEach(a=>{
+      if(S.allocs.some(b=>b.year===n&&b.name===a.name&&b.fundId===a.fundId))return;
+      S.allocs.push({id:uid(),name:a.name,fundId:a.fundId,fixed:a.fixed,year:n,day:a.day||1,source:a.source||'salary',status:{},src:{},over:{},puts:{},done:false});c++});
+    if(!c){alert('Nothing to copy — '+n+' already has these allocations.');return}
+    UI.month=n+'-01';save()},
 
   /* deductions */
-  dedFields(d){d=d||{date:UI.month===curM?todayStr:UI.month+'-01',fundId:(S.funds[0]||{}).id,amount:0,reason:'',notes:'',toReturn:false};return [{k:'date',label:'Date',type:'date',value:d.date},{k:'fundId',label:'Take from fund',type:'select',options:fundOpts(),value:d.fundId},{k:'amount',label:'Amount',type:'number',value:d.amount},{k:'reason',label:'Reason',value:d.reason},{k:'notes',label:'Notes',type:'textarea',value:d.notes},{k:'toReturn',label:'I need to return this money later',type:'checkbox',value:d.toReturn}]},
-  dedAdd(){if(!S.funds.length){alert('Add a fund first (My Funds tab).');return}form('Add deduction',A.dedFields(),o=>{if(o.amount<=0)return;S.deductions.push(Object.assign(o,{id:uid(),returned:false}));save()})},
+  dedFields(d){d=d||{date:UI.month===curM?todayStr:UI.month+'-01',fundId:(S.funds[0]||{id:'salary'}).id,amount:0,reason:'',notes:'',toReturn:false};return [{k:'date',label:'Date',type:'date',value:d.date},{k:'fundId',label:'Take from',type:'select',options:srcOpts(),value:d.fundId},{k:'amount',label:'Amount',type:'number',value:d.amount},{k:'reason',label:'Reason',value:d.reason},{k:'notes',label:'Notes',type:'textarea',value:d.notes},{k:'toReturn',label:'I need to return this money later',type:'checkbox',value:d.toReturn}]},
+  dedAdd(){form('Add deduction',A.dedFields(),o=>{if(o.amount<=0)return;S.deductions.push(Object.assign(o,{id:uid(),returned:false}));save()})},
   dedEdit(id){const d=S.deductions.find(x=>x.id===id);form('Edit deduction',A.dedFields(d),o=>{Object.assign(d,o);save()})},
   dedDel(id){if(!confirm('Delete this deduction? The amount goes back into the fund.'))return;S.deductions=S.deductions.filter(x=>x.id!==id);save()},
   ret(id){const d=S.deductions.find(x=>x.id===id);if(!confirm('Mark '+peso(d.amount)+' as returned to '+fundName(d.fundId)+'? The fund total goes back up.'))return;d.returned=true;save()},
@@ -509,7 +601,7 @@ const A={
 
   /* misc */
   newYear(){const ys=[...new Set([S.baseYear,...S.years])];const n=Math.max(...ys)+1;S.years.push(n);UI.year=n;save()},
-  restore(k,id){const o=k==='e'?S.expenses.find(x=>x.id===id):k==='l'?S.loans.find(x=>x.id===id):S.allocs.find(x=>x.id===id);if(k==='e')delete o.doneFrom;else o.done=false;save()},
+  restore(k,id){const o=k==='e'?S.expenses.find(x=>x.id===id):k==='l'?S.loans.find(x=>x.id===id):S.allocs.find(x=>x.id===id);if(k==='e'){delete o.doneFrom;A.syncExp(o)}else o.done=false;save()},
   backup(){const blob=new Blob([JSON.stringify({app:'money-tracker',exportedAt:new Date().toISOString(),state:S},null,1)],{type:'application/json'});
     const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='money-tracker-backup-'+todayStr+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
     S.lastBackup=Date.now();save()}
