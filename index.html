@@ -224,24 +224,34 @@ function vDash(){
 }
 const allocIn=m=>sum(S.allocs,a=>(a.puts||{})[m]);
 const salIn=m=>sum((S.salaries||[]).filter(s=>s.date.startsWith(m)),s=>s.amount);
-function budget(m){
+function budgetOwn(m){
   const rows=rowsFor(m),t=s=>sum(rows.filter(r=>r.status===s),r=>r.amount);
   const al=S.allocs.filter(a=>!a.done&&m>=a.startMonth);
   const paid=t('paid'),pend=t('pending'),pass=t('pass');
   const planned=sum(al,a=>a.fixed),put=sum(al,a=>(a.puts||{})[m]);
-  const sal=salIn(m);
-  return {sal,paid,pend,pass,exp:paid+pend,planned,put,left:sal-(paid+pend)-planned};
+  return {sal:salIn(m),paid,pend,pass,exp:paid+pend,planned,put};
+}
+/* Whatever is left at the end of a month rolls over into the next month, starting from the first month with salary. */
+function budget(m){
+  const first=(S.salaries||[]).map(s=>s.date.slice(0,7)).sort()[0];
+  let carry=0;
+  if(first&&m>first){for(let k=first,n=0;k<m&&n<600;k=mAdd(k,1),n++){const o=budgetOwn(k);carry+=o.sal-o.paid-o.put}}
+  const b=budgetOwn(m);
+  b.carry=carry;b.avail=carry+b.sal;b.left=b.avail-b.exp-b.planned;
+  return b;
 }
 function budgetCard(m){
   const b=budget(m);
   const line=(a,v,cls,sign)=>`<tr><td>${a}</td><td class="${cls||''}" style="text-align:right">${sign||''}${peso(v)}</td></tr>`;
   return `<div class="card"><b>🧮 ${mLabel(m)} budget — what is left from salary</b>
   <table style="max-width:460px">
-   ${line('💵 Salary received ('+mLabel(m)+' only)',b.sal,'pos')}
+   ${line('↩️ Left from '+mLabel(mAdd(m,-1)),Math.abs(b.carry),b.carry<0?'neg':'pos',b.carry<0?'− ':'')}
+   ${line('💵 Salary received ('+mLabel(m)+' only)',b.sal,'pos','+ ')}
+   ${line('<b>= Total available</b>',Math.abs(b.avail),b.avail<0?'neg':'',b.avail<0?'− ':'')}
    ${line('🧾 Expenses (Paid '+peso(b.paid)+' + Pending '+peso(b.pend)+')',b.exp,'neg','− ')}
    ${line('🎯 Allocations (fixed per month)',b.planned,'neg','− ')}
    <tr><td><b>✅ Left from salary</b></td><td style="text-align:right;font-size:18px"><b class="${b.left<0?'neg':'pos'}">${b.left<0?'− ':''}${peso(Math.abs(b.left))}</b></td></tr></table>
-  <p class="mu">Passed expenses (${peso(b.pass)}) are not counted. Allocations actually put in so far: ${peso(b.put)}. Salary is this month only, not the whole year.</p></div>`;
+  <p class="mu">Passed expenses (${peso(b.pass)}) are not counted. Allocations actually put in so far: ${peso(b.put)}. Salary is this month only, not the whole year. Money left unspent in earlier months rolls over: past months count only what you actually Paid and actually put into allocations, starting from your first salary entry. This month also counts Pending expenses and fixed allocations, so you see what will be left.</p></div>`;
 }
 
 function vSal(){
@@ -327,8 +337,8 @@ function vDed(){
 }
 
 function vYear(){
-  const ys=[...new Set([S.baseYear+1,...S.years])].sort();
-  if(!ys.includes(UI.year))UI.year=ys[0];
+  const ys=[...new Set([S.baseYear,...S.years])].sort();
+  if(!ys.includes(UI.year))UI.year=S.baseYear;
   const y=UI.year;let al=[],dl=[],lp=[],net=[],cum=0,cu=[];
   for(let i=1;i<=12;i++){const m=y+'-'+pad(i);const a=allocIn(m),d=dedIn(m);const l=sum(S.loans.flatMap(x=>x.payments).filter(p=>p.date.startsWith(m)),p=>p.amount);al.push(a);dl.push(d);lp.push(l);net.push(a-d);cum+=a-d;cu.push(cum)}
   const tr=(n,arr,cls)=>`<tr><td><b>${n}</b></td>${arr.map(v=>`<td class="${cls||''}">${v?v.toLocaleString('en-PH'):''}</td>`).join('')}<td><b>${sum(arr,v=>v).toLocaleString('en-PH')}</b></td></tr>`;
@@ -467,7 +477,7 @@ const A={
   salDel(id){if(!confirm('Delete this salary entry?'))return;S.salaries=S.salaries.filter(x=>x.id!==id);save()},
 
   /* misc */
-  newYear(){const ys=[...new Set([S.baseYear+1,...S.years])];const n=Math.max(...ys)+1;S.years.push(n);UI.year=n;save()},
+  newYear(){const ys=[...new Set([S.baseYear,...S.years])];const n=Math.max(...ys)+1;S.years.push(n);UI.year=n;save()},
   restore(k,id){const o=k==='e'?S.expenses.find(x=>x.id===id):k==='l'?S.loans.find(x=>x.id===id):S.allocs.find(x=>x.id===id);if(k==='e')delete o.doneFrom;else o.done=false;save()},
   backup(){const blob=new Blob([JSON.stringify({app:'money-tracker',exportedAt:new Date().toISOString(),state:S},null,1)],{type:'application/json'});
     const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='money-tracker-backup-'+todayStr+'.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
